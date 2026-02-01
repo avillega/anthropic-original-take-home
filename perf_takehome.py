@@ -17,6 +17,7 @@ We recommend you look through problem.py next.
 """
 
 from collections import defaultdict
+from dataclasses import dataclass, field
 import random
 import unittest
 
@@ -35,6 +36,386 @@ from problem import (
     build_mem_image,
     reference_kernel2,
 )
+
+
+@dataclass
+class VReg:
+    id: int
+    is_vec: bool = False
+    producer: int | None = None  # idx of the instruction that produces this Reg
+    last_use: int = 0
+    addr: int | None = None
+
+
+@dataclass
+class SSAInst:
+    idx: int  # position in instruction list
+    engine: Engine
+    op: str
+    dest: VReg | None = None  # can be none for stored
+    src: list[VReg | int] = field(default_factory=list)
+
+
+class SSABuilder:
+    def __init__(self):
+        self.instructions: list[SSAInst] = list()
+        self.next_reg = 0
+
+    def _vreg(self, is_vec: bool) -> VReg:
+        vreg = VReg(self.next_reg, is_vec=is_vec)
+        self.next_reg += 1
+        return vreg
+
+    def _emit(self, engine, op, dest, srcs) -> VReg:
+        idx = len(self.instructions)
+        if dest:
+            dest.producer = idx
+
+        instr = SSAInst(idx, engine, op, dest, srcs)
+        self.instructions.append(instr)
+        for src in [src for src in instr.src if isinstance(src, VReg)]:
+            src.last_use = instr.idx
+
+        return dest
+
+    def _is_ready(self, instr: SSAInst, done: list[bool]) -> bool:
+        for src in instr.src:
+            if isinstance(src, VReg):
+                if src.producer is not None and not done[src.producer]:
+                    return False
+
+        return True
+
+    def const(self, value: int) -> VReg:
+        dst = self._vreg(is_vec=False)
+        return self._emit("load", "const", dst, [value])
+
+    def alu(self, op, src1: VReg, src2: VReg, dst_vec=False) -> VReg:
+        dst = self._vreg(is_vec=dst_vec)
+        return self._emit("alu", op, dst, [src1, src2])
+
+    def valu(self, op, vsrc1: VReg, vsrc2: VReg) -> VReg:
+        dst = self._vreg(is_vec=True)
+        return self._emit("valu", op, dst, [vsrc1, vsrc2])
+
+    def valu3(self, op, vsrc1: VReg, vsrc2: VReg, vsrc3: VReg) -> VReg:
+        dst = self._vreg(is_vec=True)
+        return self._emit("valu", op, dst, [vsrc1, vsrc2, vsrc3])
+
+    def vbroadcast(self, scalar: VReg) -> VReg:
+        dst = self._vreg(is_vec=True)
+        assert not scalar.is_vec
+        return self._emit("valu", "vbroadcast", dst, [scalar])
+
+    def vload(self, addr: VReg) -> VReg:
+        dst = self._vreg(is_vec=True)
+        return self._emit("load", "vload", dst, [addr])
+
+    def load(self, addr: VReg) -> VReg:
+        dst = self._vreg(is_vec=False)
+        return self._emit("load", "load", dst, [addr])
+
+    def load_offset(self, dst, addr, offset):
+        assert dst.is_vec
+        assert addr.is_vec
+        self._emit("load", "load_offset", dst, [addr, offset])
+
+    def vstore(self, addr, vsrc) -> VReg:
+        return self._emit("store", "vstore", None, [addr, vsrc])
+
+    def store(self, addr, src) -> VReg:
+        return self._emit("store", "store", None, [addr, src])
+
+    def build_kernel(self, batch_size: int, rounds: int, vlen: int, unroll: int = 16):
+        header_addrs = [self.const(i) for i in range(7)]
+        [
+            h_rounds,
+            h_n_nodes,
+            h_batch_size,
+            h_forest_height,
+            h_forest_values_p,
+            h_inp_indices_p,
+            h_inp_values_p,
+        ] = [self.load(h_addr) for h_addr in header_addrs]
+
+        vone = self.vbroadcast(self.const(1))
+        vtwo = self.vbroadcast(self.const(2))
+        v_n_nodes = self.vbroadcast(h_n_nodes)
+        v_forest_p = self.vbroadcast(h_forest_values_p)
+
+        hash_stages = []
+        for _, (op1, val1, op2, op3, val3) in enumerate(HASH_STAGES):
+            vval1 = self.vbroadcast(self.const(val1))
+            vval3 = self.vbroadcast(self.const(val3))
+            hash_stages.append((op1, vval1, op2, op3, vval3))
+
+        vec_groups = batch_size // vlen
+
+        for vg_base in range(0, vec_groups, unroll):
+            # Load all unrolled groups
+            vg_data = []
+            for u in range(unroll):
+                vg = vg_base + u
+                if vg >= vec_groups:
+                    break
+                i = self.const(vg * vlen)
+                iaddr = self.alu("+", h_inp_indices_p, i)
+                vaddr = self.alu("+", h_inp_values_p, i)
+                vidx = self.vload(iaddr)
+                vval = self.vload(vaddr)
+                vg_data.append((iaddr, vaddr, vidx, vval))
+
+            for _ in range(rounds):
+                # Compute tree addresses for ALL groups first
+                vtree_addrs = []
+                for iaddr, vaddr, vidx, vval in vg_data:
+                    vtree_addr = self.valu("+", v_forest_p, vidx)
+                    vtree_addrs.append(vtree_addr)
+
+                # Gather for ALL groups (scheduler interleaves these)
+                vnode_vals = []
+                for vtree_addr in vtree_addrs:
+                    vnode_val = self._vreg(is_vec=True)
+                    for vi in range(vlen):
+                        self.load_offset(vnode_val, vtree_addr, vi)
+                    vnode_vals.append(vnode_val)
+
+                # Hash for ALL groups (can overlap with later gathers)
+                new_vg_data = []
+                for idx, (iaddr, vaddr, vidx, vval) in enumerate(vg_data):
+                    vval = self.valu("^", vval, vnode_vals[idx])
+                    for op1, vval1, op2, op3, vval3 in hash_stages:
+                        vt1 = self.valu(op1, vval, vval1)
+                        vt2 = self.valu(op3, vval, vval3)
+                        vval = self.valu(op2, vt1, vt2)
+
+                    # idx = 2* idx + (1 + (val & 1))
+                    vand = self.valu("&", vval, vone)
+                    vplus = self.valu("+", vand, vone)
+                    vidx = self.valu3("multiply_add", vidx, vtwo, vplus)
+
+                    # idx = 0 if idx >= n_nodes else idx
+                    vless = self.valu("<", vidx, v_n_nodes)
+                    vidx = self.valu("*", vidx, vless)
+                    new_vg_data.append((iaddr, vaddr, vidx, vval))
+
+                vg_data = new_vg_data
+            ###=========end for rounds
+
+            # Store all groups
+            for iaddr, vaddr, vidx, vval in vg_data:
+                self.vstore(iaddr, vidx)
+                self.vstore(vaddr, vval)
+
+    def build(self, batch_size: int, rounds: int, vlen: int):
+        self.build_kernel(batch_size=batch_size, rounds=rounds, vlen=vlen)
+        cycles = self.schedule()
+        self.register_allocation(cycles)
+        machine_instr = self.codegen(cycles)
+        return machine_instr
+
+    def schedule(self):
+        done = [False] * len(self.instructions)
+        cycles = list()
+
+        while not all(done):
+            cycle: list[SSAInst] = list()
+            capacity = {**SLOT_LIMITS}
+            to_mark = []
+            for inst in self.instructions:
+                if not done[inst.idx] and self._is_ready(inst, done) and capacity[inst.engine] > 0:
+                    cycle.append(inst)
+                    capacity[inst.engine] -= 1
+                    to_mark.append(inst.idx)
+            for idx in to_mark:
+                done[idx] = True
+            cycles.append(cycle)
+
+        self.print_utilization(cycles)
+        return cycles
+
+    def print_utilization(self, cycles: list[list[SSAInst]]):
+        from collections import defaultdict
+
+        engine_usage: dict[str, list[int]] = defaultdict(list)
+        total_slots_used = 0
+        total_slots_available = 0
+
+        for cycle in cycles:
+            cycle_usage: dict[str, int] = defaultdict(int)
+            for instr in cycle:
+                cycle_usage[instr.engine] += 1
+
+            for engine, limit in SLOT_LIMITS.items():
+                if engine == "debug":
+                    continue
+                used = cycle_usage.get(engine, 0)
+                engine_usage[engine].append(used)
+                total_slots_used += used
+                total_slots_available += limit
+
+        print(f"\n{'=' * 60}")
+        print(f"SCHEDULER UTILIZATION STATS ({len(cycles)} cycles)")
+        print(f"{'=' * 60}")
+
+        for engine in ["alu", "valu", "load", "store", "flow"]:
+            usage = engine_usage[engine]
+            limit = SLOT_LIMITS[engine]
+            total_used = sum(usage)
+            max_possible = limit * len(cycles)
+            avg = total_used / len(cycles) if cycles else 0
+            peak = max(usage) if usage else 0
+            utilization = (total_used / max_possible * 100) if max_possible > 0 else 0
+
+            print(
+                f"{engine:6}: avg={avg:5.2f}/{limit}  peak={peak:2}/{limit}  util={utilization:5.1f}%  total={total_used}"
+            )
+
+        overall_util = (total_slots_used / total_slots_available * 100) if total_slots_available > 0 else 0
+        print(f"{'=' * 60}")
+        print(f"Overall: {total_slots_used}/{total_slots_available} slots ({overall_util:.1f}%)")
+        print(f"{'=' * 60}\n")
+
+    def register_allocation(self, cycles: list[list[SSAInst]]):  # map v_reg -> addr
+        free_scalars: list[int] = []
+        free_vectors: list[int] = []
+        ptr = 0
+
+        def alloc_vec(dst: VReg):
+            assert dst.is_vec
+            nonlocal ptr
+            nonlocal free_vectors
+            addr: int
+            if free_vectors:
+                addr = free_vectors.pop()
+            else:
+                addr = ptr
+                ptr += VLEN
+
+            assert ptr < SCRATCH_SIZE
+            dst.addr = addr
+
+        def alloc_scalar(dst: VReg):
+            assert not dst.is_vec
+            nonlocal ptr
+            nonlocal free_scalars
+            addr: int
+            if free_scalars:
+                addr = free_scalars.pop()
+            else:
+                addr = ptr
+                ptr += 1
+
+            assert ptr < SCRATCH_SIZE
+            dst.addr = addr
+
+        for cycle in cycles:
+            # Allocate dst
+            for instr in cycle:
+                if (dst := instr.dest) is not None:
+                    if dst.addr is None:
+                        if dst.is_vec:
+                            alloc_vec(dst)
+                        else:
+                            alloc_scalar(dst)
+
+            # Free resources
+            for instr in cycle:
+                for src in instr.src:
+                    if isinstance(src, VReg) and src.last_use == instr.idx:
+                        addr = src.addr
+                        assert addr is not None
+                        if src.is_vec:
+                            free_vectors.append(addr)
+                        else:
+                            free_scalars.append(addr)
+
+    def codegen(self, cycles: list[list[SSAInst]]):
+        code_cycles: list[dict[Engine, list[tuple]]] = []
+        for cycle in cycles:
+            code_cycle: dict[Engine, list[tuple]] = {}
+            for instr in cycle:
+                if instr.engine not in code_cycle:
+                    code_cycle[instr.engine] = []
+
+                code_cycle[instr.engine].append(self.emit_gen(instr.engine, instr))
+
+            code_cycles.append(code_cycle)
+
+        return code_cycles
+
+    def emit_gen(self, engine: Engine, instr: SSAInst) -> tuple:
+        match engine:
+            case "alu":
+                assert instr.dest is not None
+                assert isinstance(instr.src[0], VReg)
+                assert isinstance(instr.src[1], VReg)
+                return (instr.op, instr.dest.addr, instr.src[0].addr, instr.src[1].addr)
+            case "valu":
+                assert instr.dest is not None
+                match instr.op:
+                    case "vbroadcast":
+                        assert isinstance(instr.src[0], VReg)
+                        return (instr.op, instr.dest.addr, instr.src[0].addr)
+                    case "multiply_add":
+                        assert isinstance(instr.src[0], VReg)
+                        assert isinstance(instr.src[1], VReg)
+                        assert isinstance(instr.src[2], VReg)
+                        return (
+                            instr.op,
+                            instr.dest.addr,
+                            instr.src[0].addr,
+                            instr.src[1].addr,
+                            instr.src[2].addr,
+                        )
+                    case _:
+                        assert isinstance(instr.src[0], VReg)
+                        assert isinstance(instr.src[1], VReg)
+                        return (instr.op, instr.dest.addr, instr.src[0].addr, instr.src[1].addr)
+
+            case "load":
+                match instr.op:
+                    case "load":
+                        dest, src = instr.dest, instr.src[0]
+                        assert dest is not None
+                        assert isinstance(src, VReg)
+                        return (instr.op, dest.addr, src.addr)
+                    case "vload":
+                        dest, src = instr.dest, instr.src[0]
+                        assert dest is not None
+                        assert isinstance(src, VReg)
+                        assert dest.is_vec
+                        assert not src.is_vec
+                        return (instr.op, dest.addr, src.addr)
+                    case "load_offset":
+                        dest, src, offset = instr.dest, instr.src[0], instr.src[1]
+                        assert dest is not None
+                        assert isinstance(src, VReg)
+                        assert isinstance(offset, int)
+                        return ("load_offset", dest.addr, src.addr, offset)
+                    case "const":
+                        dest, value = instr.dest, instr.src[0]
+                        assert dest is not None
+                        assert isinstance(value, int)
+                        return ("const", dest.addr, value)
+                    case _:
+                        raise NotImplementedError(f"Unknown load op {instr.op}")
+            case "store":
+                match instr.op:
+                    case "store" | "vstore":
+                        dest, addr, src = instr.dest, instr.src[0], instr.src[1]
+                        assert dest is None
+                        assert isinstance(addr, VReg)
+                        assert isinstance(src, VReg)
+                        return (instr.op, addr.addr, src.addr)
+                    case _:
+                        raise NotImplementedError(f"Unknown store op {instr.op}")
+            case "flow":
+                match instr.op:
+                    case "pause":
+                        return ("pause",)
+                    case _:
+                        raise NotImplementedError(f"Unknown flow op {instr.op}")
 
 
 class KernelBuilder:
@@ -79,24 +460,15 @@ class KernelBuilder:
             self.const_map[val] = addr
         return self.const_map[val]
 
-    def build_hash(self, val_hash_addr, tmp1, tmp2, round, i):
-        slots = []
-
-        for hi, (op1, val1, op2, op3, val3) in enumerate(HASH_STAGES):
-            slots.append(("alu", (op1, tmp1, val_hash_addr, self.scratch_const(val1))))
-            slots.append(("alu", (op3, tmp2, val_hash_addr, self.scratch_const(val3))))
-            slots.append(("alu", (op2, val_hash_addr, tmp1, tmp2)))
-            slots.append(("debug", ("compare", val_hash_addr, (round, i, "hash_stage", hi))))
-
-        return slots
-
-    def build_vhash(self, val_hash_addr, tmp1, tmp2, round, vec_group):
-        """Vector version of hash - operates on VLEN elements at once."""
-        slots = []
-
-        return slots
-
     def build_kernel(self, forest_height: int, n_nodes: int, batch_size: int, rounds: int):
+        self.add("flow", ("pause",))
+        ssa = SSABuilder()
+        insts = ssa.build(batch_size, rounds, VLEN)
+        self.instrs.extend(insts)
+        self.add("flow", ("pause",))
+        # print("instructions:", *self.instrs, sep="\n")
+
+    def build_kernel_old(self, forest_height: int, n_nodes: int, batch_size: int, rounds: int):
         """
         Vectorized implementation using VLEN=8 element vectors.
         The main challenge is that node_val lookup uses indirect indexing (gather),
@@ -250,7 +622,9 @@ def do_kernel_test(
         assert (
             machine.mem[inp_values_p : inp_values_p + len(inp.values)]
             == ref_mem[inp_values_p : inp_values_p + len(inp.values)]
-        ), f"Incorrect result on round {i}"
+        ), (
+            f"Incorrect result on round {i}:\n machine: {machine.mem[inp_values_p : inp_values_p + len(inp.values)]}\nref: {ref_mem[inp_values_p : inp_values_p + len(inp.values)]}"
+        )
         inp_indices_p = ref_mem[5]
         if prints:
             print(machine.mem[inp_indices_p : inp_indices_p + len(inp.indices)])
