@@ -1,3 +1,12 @@
+This is my solution to Anthropic's Original Performance Take-Home
+
+While there was AI aid, most of the code was written by hand. Most AI usage came in the form of exploring ideas and learning new concepts and strategies.
+
+The big breakthrough for me was moving from emitting instructions directly to emitting SSA instructions, improving/maximizing data independence and improving how many instructions could be packed into a cycle. Since the kernel is SSA, scheduling is a very simple greedy algorithm that finds the next ready instruction and puts it in the current cycle if there are slots available.
+
+Register allocation is also very simple and has no constraints on how much memory to allocate, but reuses as much as possible. This seems to be enough for this problem given that it does not hit the SCRATCH limits. 
+
+---
 # Anthropic's Original Performance Take-Home
 
 This repo contains a version of Anthropic's original performance take-home, before Claude Opus 4.5 started doing better than humans given only 2 hours.
