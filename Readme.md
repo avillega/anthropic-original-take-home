@@ -4,8 +4,26 @@ While there was AI aid, most of the code was written by hand. Most AI usage came
 
 The big breakthrough for me was moving from emitting instructions directly to emitting SSA instructions, improving/maximizing data independence and improving how many instructions could be packed into a cycle. Since the kernel is SSA, scheduling is a very simple greedy algorithm that finds the next ready instruction and puts it in the current cycle if there are slots available.
 
-Register allocation is also very simple and has no constraints on how much memory to allocate, but reuses as much as possible. This seems to be enough for this problem given that it does not hit the SCRATCH limits. 
+Register allocation is also very simple and has no constraints on how much memory to allocate, but reuses as much as possible. This seems to be enough for this problem given that it does not hit the SCRATCH limits.
 
+My goal was not to beat the challenge or get a job at Anthropic. This was a fun learning excercise. My best attempt yielded this stats
+
+```
+============================================================
+SCHEDULER UTILIZATION STATS (2202 cycles)
+============================================================
+alu   : avg= 0.03/12  peak= 4/12  util=  0.2%  total=64
+valu  : avg= 5.82/6  peak= 6/6  util= 97.0%  total=12816
+load  : avg= 1.92/2  peak= 2/2  util= 95.8%  total=4220
+store : avg= 0.03/2  peak= 2/2  util=  1.5%  total=64
+flow  : avg= 0.00/1  peak= 0/1  util=  0.0%  total=0
+============================================================
+Overall: 17164/50646 slots (33.9%)
+============================================================
+
+CYCLES:  2204
+Speedup over baseline:  67.02994555353902
+```
 ---
 # Anthropic's Original Performance Take-Home
 
